@@ -2,9 +2,9 @@ import { google } from 'googleapis';
 import { getAuthenticatedClient } from '../lib/auth';
 import { error, debug, success, warning, initCommand, withSpinner, formatTimestampWithTimezone, validateDateOption, validateDateRange, withRateLimitRetry, runOrExit } from '../lib/utils';
 import {
-  isReportCached,
   saveReportToCache,
   loadCacheIndex,
+  saveCacheIndex,
   loadReportMetadata,
   ensureCacheDir,
 } from '../lib/cache';
@@ -73,6 +73,15 @@ async function fetchReportsCommand(options: FetchReportsOptions): Promise<void> 
       spinner.text = 'Initializing...';
       const auth = await getAuthenticatedClient();
       const youtubeReporting = google.youtubereporting({ version: 'v1', auth });
+
+      // Load the cache index ONCE for this run. isReportCached()/addCacheEntry()
+      // each reload and reparse the whole multi-megabyte index; called per
+      // listed report that is O(n^2) in archive size. Holding it in memory and
+      // flushing once at the end keeps the on-disk format identical while
+      // making lookups O(1) against a Map.
+      const cacheIndex = await loadCacheIndex(channelId);
+      const cachedIds = new Set(cacheIndex.entries.map((entry) => entry.reportId));
+      let indexDirty = false;
 
       // Step 1: Discover report types
       spinner.text = 'Discovering report types...';
@@ -247,7 +256,7 @@ async function fetchReportsCommand(options: FetchReportsOptions): Promise<void> 
         const endTime = report.endTime!;
 
         // Check if already cached (by unique report ID, not date overlap)
-        const alreadyCached = await isReportCached(channelId, reportId);
+        const alreadyCached = cachedIds.has(reportId);
 
         if (alreadyCached && !options.force) {
           debug(`Skipping cached report: ${reportId} (${startTime} to ${endTime})`);
@@ -285,7 +294,9 @@ async function fetchReportsCommand(options: FetchReportsOptions): Promise<void> 
             isComplete: true,
             fileSize: csvData.length,
             row_count: data.length,
-          });
+          }, cacheIndex);
+          cachedIds.add(reportId);
+          indexDirty = true;
 
           typeDownloaded++;
           debug(`Downloaded and cached: ${reportId}`);
@@ -302,13 +313,23 @@ async function fetchReportsCommand(options: FetchReportsOptions): Promise<void> 
       totalDownloaded += typeDownloaded;
       totalSkipped += typeSkipped;
       totalErrors += typeErrors;
+
+      // Flush after each report type rather than once at the very end: a crash
+      // during a long run then orphans at most one type's CSVs, and the next
+      // run re-downloads just that set. Still O(number of types) writes instead
+      // of O(number of reports).
+      if (indexDirty) {
+        await saveCacheIndex(channelId, cacheIndex);
+        indexDirty = false;
+        debug(`Flushed cache index with ${cacheIndex.entries.length} entries`);
+      }
     }
 
     // Step 3: Verification mode (optional)
     if (options.verify) {
       spinner.text = 'Verifying cached files...';
 
-      const index = await loadCacheIndex(channelId);
+      const index = cacheIndex;
       let verified = 0;
       let corrupted = 0;
       let rebuilt = 0;

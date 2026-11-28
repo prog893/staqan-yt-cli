@@ -603,7 +603,8 @@ export async function saveReportToCache(
   reportId: string,
   reportTypeId: string,
   csvData: string,
-  metadata: ReportMetadata
+  metadata: ReportMetadata,
+  index?: CacheIndex
 ): Promise<void> {
   const reportTypeDir = getReportTypeDir(channelId, reportTypeId);
   await fs.mkdir(reportTypeDir, { recursive: true });
@@ -613,7 +614,7 @@ export async function saveReportToCache(
   await fs.writeFile(csvPath, csvData, 'utf-8');
   await saveReportMetadata(channelId, metadata);
 
-  await addCacheEntry(channelId, {
+  const entry: CacheIndexEntry = {
     reportId,
     reportTypeId,
     channelId,
@@ -626,7 +627,20 @@ export async function saveReportToCache(
     expiresAt: metadata.expiresAt,
     fileSize: metadata.fileSize,
     row_count: metadata.row_count,
-  });
+  };
+
+  if (index) {
+    // Caller owns persistence. Stage the entry in the supplied index so it can
+    // write the whole index once per batch instead of once per report. Without
+    // this, fetch-reports rewrote a multi-megabyte JSON file for every single
+    // downloaded report (O(n^2) in archive size).
+    const existingIndex = index.entries.findIndex((e) => e.reportId === reportId);
+    if (existingIndex >= 0) index.entries[existingIndex] = entry;
+    else index.entries.push(entry);
+  } else {
+    // Existing behaviour for every other caller: persist immediately.
+    await addCacheEntry(channelId, entry);
+  }
 
   debug(`Saved report to cache: ${reportId}`);
 }

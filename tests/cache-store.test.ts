@@ -20,6 +20,7 @@ import {
   pickNewestPerWindow,
   readCachedReport,
   saveReportToCache,
+  saveCacheIndex,
 } from '../lib/cache';
 import type { CacheIndexEntry, ReportMetadata } from '../types';
 
@@ -75,6 +76,39 @@ async function store(meta: ReportMetadata, csv: string) {
 describe('data dir redirection', () => {
   it('resolves the archive root from STAQAN_YT_DATA_DIR at call time', () => {
     expect(getDataDir()).toBe(tmpRoot);
+  });
+});
+
+describe('batched cache index writes', () => {
+  it('stages entries in a supplied index without touching the on-disk index until flushed', async () => {
+    // fetch-reports passes one index for the whole run. Before the batching
+    // change, saveReportToCache() rewrote the entire JSON index per report.
+    const index = await loadCacheIndex(CHANNEL);
+    const indexPath = path.join(tmpRoot, CHANNEL, 'reports', 'cache-index.json');
+
+    await saveReportToCache(CHANNEL, 'batch-1', TYPE, csvFor(['20260301'], '10'), metadataFor({ reportId: 'batch-1' }), index);
+    await saveReportToCache(CHANNEL, 'batch-2', TYPE, csvFor(['20260302'], '20'), metadataFor({ reportId: 'batch-2' }), index);
+
+    // No flush yet: index entries are staged in memory only.
+    expect(index.entries.map((e) => e.reportId)).toEqual(['batch-1', 'batch-2']);
+    expect(await fs.exists(indexPath)).toBe(false);
+
+    await saveCacheIndex(CHANNEL, index);
+    const persisted = await loadCacheIndex(CHANNEL);
+    expect(persisted.entries.map((e) => e.reportId)).toEqual(['batch-1', 'batch-2']);
+
+    // Reports are still readable after a batched write.
+    expect((await readCachedReport(CHANNEL, 'batch-1', TYPE))!.data).toHaveLength(1);
+  });
+
+  it('does not duplicate an existing entry when the reportId is already indexed', async () => {
+    const index = await loadCacheIndex(CHANNEL);
+    const meta = metadataFor({ reportId: 'same-1' });
+    await saveReportToCache(CHANNEL, 'same-1', TYPE, csvFor(['20260301'], '10'), meta, index);
+    await saveReportToCache(CHANNEL, 'same-1', TYPE, csvFor(['20260301'], '11'), meta, index);
+    expect(index.entries.filter((e) => e.reportId === 'same-1')).toHaveLength(1);
+    await saveCacheIndex(CHANNEL, index);
+    expect((await loadCacheIndex(CHANNEL)).entries).toHaveLength(1);
   });
 });
 
