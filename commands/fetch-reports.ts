@@ -4,7 +4,7 @@ import { error, debug, success, warning, initCommand, withSpinner, formatTimesta
 import {
   saveReportToCache,
   loadCacheIndex,
-  saveCacheIndex,
+  flushStagedEntries,
   loadReportMetadata,
   ensureCacheDir,
 } from '../lib/cache';
@@ -12,6 +12,7 @@ import { getAuthenticatedChannelId, assertChannelMatchesAuthenticated } from '..
 import { getConfigValue, getLockTimeout } from '../lib/config';
 import { acquireLock, getLockPath } from '../lib/lock';
 import { downloadReport } from '../lib/reports';
+import type { CacheIndexEntry } from '../types';
 import chalk from 'chalk';
 
 interface FetchReportsOptions {
@@ -76,12 +77,13 @@ async function fetchReportsCommand(options: FetchReportsOptions): Promise<void> 
 
       // Load the cache index ONCE for this run. isReportCached()/addCacheEntry()
       // each reload and reparse the whole multi-megabyte index; called per
-      // listed report that is O(n^2) in archive size. Holding it in memory and
-      // flushing once at the end keeps the on-disk format identical while
-      // making lookups O(1) against a Map.
+      // listed report that is O(n^2) in archive size. Keep the known reportIds
+      // in a Set for O(1) lookups and stage new entries in a Map for a batched
+      // flush. flushStagedEntries() reloads the on-disk index before writing,
+      // so a concurrent writer's entries are never discarded.
       const cacheIndex = await loadCacheIndex(channelId);
       const cachedIds = new Set(cacheIndex.entries.map((entry) => entry.reportId));
-      let indexDirty = false;
+      const stagedEntries = new Map<string, CacheIndexEntry>();
 
       // Step 1: Discover report types
       spinner.text = 'Discovering report types...';
@@ -294,9 +296,8 @@ async function fetchReportsCommand(options: FetchReportsOptions): Promise<void> 
             isComplete: true,
             fileSize: csvData.length,
             row_count: data.length,
-          }, cacheIndex);
+          }, stagedEntries);
           cachedIds.add(reportId);
-          indexDirty = true;
 
           typeDownloaded++;
           debug(`Downloaded and cached: ${reportId}`);
@@ -318,18 +319,16 @@ async function fetchReportsCommand(options: FetchReportsOptions): Promise<void> 
       // during a long run then orphans at most one type's CSVs, and the next
       // run re-downloads just that set. Still O(number of types) writes instead
       // of O(number of reports).
-      if (indexDirty) {
-        await saveCacheIndex(channelId, cacheIndex);
-        indexDirty = false;
-        debug(`Flushed cache index with ${cacheIndex.entries.length} entries`);
-      }
+      await flushStagedEntries(channelId, stagedEntries);
     }
 
     // Step 3: Verification mode (optional)
     if (options.verify) {
       spinner.text = 'Verifying cached files...';
 
-      const index = cacheIndex;
+      // Reload rather than reusing the startup snapshot: the batched flushes
+      // above (and any concurrent writer) may have changed the index.
+      const index = await loadCacheIndex(channelId);
       let verified = 0;
       let corrupted = 0;
       let rebuilt = 0;
