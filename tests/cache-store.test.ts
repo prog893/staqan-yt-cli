@@ -108,9 +108,13 @@ describe('batched cache index writes', () => {
     // writer's entry; flushing into a freshly loaded index must keep it.
     const staged = new Map<string, CacheIndexEntry>();
     const other = metadataFor({ reportId: 'other-writer' });
+    await saveReportToCache(CHANNEL, 'batch-1', TYPE, csvFor(['20260302'], '10'), metadataFor({ reportId: 'batch-1' }), staged);
+
+    // Commit the other writer AFTER staging begins: an implementation that
+    // snapshots the index when staging starts would pass if we wrote this
+    // before staging, while still losing a real concurrent commit.
     await saveReportToCache(CHANNEL, 'other-writer', TYPE, csvFor(['20260301'], '5'), other);
 
-    await saveReportToCache(CHANNEL, 'batch-1', TYPE, csvFor(['20260302'], '10'), metadataFor({ reportId: 'batch-1' }), staged);
     await flushStagedEntries(CHANNEL, staged);
 
     const persisted = await loadCacheIndex(CHANNEL);
