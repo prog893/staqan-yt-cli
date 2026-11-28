@@ -39,6 +39,7 @@ import listReportJobsCommand = require('../commands/list-report-jobs');
 import getReportDataCommand = require('../commands/get-report-data');
 import fetchReportsCommand = require('../commands/fetch-reports');
 import cacheCommand = require('../commands/cache');
+import analyticsDbCommand = require('../commands/analytics-db');
 import completeCommand = require('../commands/complete');
 
 // Helper function to wrap command actions to handle "help" as an argument
@@ -541,6 +542,15 @@ program
   .option('-y, --yes', 'Skip confirmation prompt')
   .option('-v, --verbose', 'Enable verbose output with debug information')
   .action(withHelpWrapper('cache', cacheCommand));
+
+program
+  .command('analytics-db')
+  .description('Manage the derived analytics database built from cached CSVs')
+  .option('-c, --channel <handle>', 'Channel handle or ID (overrides config default)')
+  .option('--rebuild', 'Rebuild the derived DB from the local CSV archive')
+  .option('--delete', 'Delete the derived DB (the CSV archive is untouched)')
+  .option('-v, --verbose', 'Enable verbose output with debug information')
+  .action(withHelpWrapper('analytics-db', analyticsDbCommand));
 
 const completeCmd = new Command('__complete')
   .description('Internal completion helper')
