@@ -20,6 +20,7 @@ import {
   pickNewestPerWindow,
   readCachedReport,
   saveReportToCache,
+  flushStagedEntries,
 } from '../lib/cache';
 import type { CacheIndexEntry, ReportMetadata } from '../types';
 
@@ -75,6 +76,59 @@ async function store(meta: ReportMetadata, csv: string) {
 describe('data dir redirection', () => {
   it('resolves the archive root from STAQAN_YT_DATA_DIR at call time', () => {
     expect(getDataDir()).toBe(tmpRoot);
+  });
+});
+
+describe('batched cache index writes', () => {
+  it('stages entries in a Map without touching the on-disk index until flushed', async () => {
+    // fetch-reports passes one staged Map for the whole run. Before the batching
+    // change, saveReportToCache() rewrote the entire JSON index per report.
+    const staged = new Map<string, CacheIndexEntry>();
+    const indexPath = path.join(tmpRoot, CHANNEL, 'reports', 'cache-index.json');
+
+    await saveReportToCache(CHANNEL, 'batch-1', TYPE, csvFor(['20260301'], '10'), metadataFor({ reportId: 'batch-1' }), staged);
+    await saveReportToCache(CHANNEL, 'batch-2', TYPE, csvFor(['20260302'], '20'), metadataFor({ reportId: 'batch-2' }), staged);
+
+    // No flush yet: index entries are staged in memory only.
+    expect([...staged.keys()]).toEqual(['batch-1', 'batch-2']);
+    expect(await fs.exists(indexPath)).toBe(false);
+
+    await flushStagedEntries(CHANNEL, staged);
+    const persisted = await loadCacheIndex(CHANNEL);
+    expect(persisted.entries.map((e) => e.reportId)).toEqual(['batch-1', 'batch-2']);
+    expect(staged.size).toBe(0);
+
+    // Reports are still readable after a batched write.
+    expect((await readCachedReport(CHANNEL, 'batch-1', TYPE))!.data).toHaveLength(1);
+  });
+
+  it('preserves entries committed by another writer between staging and flush', async () => {
+    // Regression for CodeRabbit finding on PR #210: a long fetch can outlive
+    // the lock staleness window. A startup snapshot would drop the other
+    // writer's entry; flushing into a freshly loaded index must keep it.
+    const staged = new Map<string, CacheIndexEntry>();
+    const other = metadataFor({ reportId: 'other-writer' });
+    await saveReportToCache(CHANNEL, 'batch-1', TYPE, csvFor(['20260302'], '10'), metadataFor({ reportId: 'batch-1' }), staged);
+
+    // Commit the other writer AFTER staging begins: an implementation that
+    // snapshots the index when staging starts would pass if we wrote this
+    // before staging, while still losing a real concurrent commit.
+    await saveReportToCache(CHANNEL, 'other-writer', TYPE, csvFor(['20260301'], '5'), other);
+
+    await flushStagedEntries(CHANNEL, staged);
+
+    const persisted = await loadCacheIndex(CHANNEL);
+    expect(persisted.entries.map((e) => e.reportId).sort()).toEqual(['batch-1', 'other-writer']);
+  });
+
+  it('does not duplicate an existing entry when the reportId is already indexed', async () => {
+    const staged = new Map<string, CacheIndexEntry>();
+    const meta = metadataFor({ reportId: 'same-1' });
+    await saveReportToCache(CHANNEL, 'same-1', TYPE, csvFor(['20260301'], '10'), meta, staged);
+    await saveReportToCache(CHANNEL, 'same-1', TYPE, csvFor(['20260301'], '11'), meta, staged);
+    expect(staged.size).toBe(1);
+    await flushStagedEntries(CHANNEL, staged);
+    expect((await loadCacheIndex(CHANNEL)).entries).toHaveLength(1);
   });
 });
 

@@ -603,7 +603,8 @@ export async function saveReportToCache(
   reportId: string,
   reportTypeId: string,
   csvData: string,
-  metadata: ReportMetadata
+  metadata: ReportMetadata,
+  staged?: Map<string, CacheIndexEntry>
 ): Promise<void> {
   const reportTypeDir = getReportTypeDir(channelId, reportTypeId);
   await fs.mkdir(reportTypeDir, { recursive: true });
@@ -613,7 +614,7 @@ export async function saveReportToCache(
   await fs.writeFile(csvPath, csvData, 'utf-8');
   await saveReportMetadata(channelId, metadata);
 
-  await addCacheEntry(channelId, {
+  const entry: CacheIndexEntry = {
     reportId,
     reportTypeId,
     channelId,
@@ -626,9 +627,44 @@ export async function saveReportToCache(
     expiresAt: metadata.expiresAt,
     fileSize: metadata.fileSize,
     row_count: metadata.row_count,
-  });
+  };
+
+  if (staged) {
+    // Caller owns persistence: stage for a batched flush instead of rewriting
+    // the multi-megabyte index once per report.
+    staged.set(reportId, entry);
+  } else {
+    // Existing behaviour for every other caller: persist immediately.
+    await addCacheEntry(channelId, entry);
+  }
 
   debug(`Saved report to cache: ${reportId}`);
+}
+
+/**
+ * Flush batched entries into the on-disk index, preserving concurrent writes.
+ *
+ * Reloading before the write is deliberate: a long fetch can outlive the
+ * 30-minute lock staleness window, letting another run commit its own entries
+ * to the index while this run is in flight. Writing a snapshot taken at
+ * startup would silently drop them. Only this run's staged reportIds are
+ * merged, and our freshly downloaded entries win on conflict.
+ */
+export async function flushStagedEntries(
+  channelId: string,
+  staged: Map<string, CacheIndexEntry>
+): Promise<void> {
+  if (staged.size === 0) return;
+
+  const index = await loadCacheIndex(channelId);
+  for (const [reportId, entry] of staged) {
+    const existingIndex = index.entries.findIndex((e) => e.reportId === reportId);
+    if (existingIndex >= 0) index.entries[existingIndex] = entry;
+    else index.entries.push(entry);
+  }
+  await saveCacheIndex(channelId, index);
+  debug(`Flushed cache index with ${index.entries.length} entries`);
+  staged.clear();
 }
 
 /**
