@@ -26,6 +26,8 @@ import { parseVideoId, initCommand, toLocalYmd, validateDateOption, debug } from
 import { fetchVideoAnalytics, fetchTrafficSources, fetchSearchTerms, fetchVideoRetention, fetchChannelAnalytics, fetchChannelSearchTerms, ALL_TIME_START_DATE } from '../lib/analytics';
 import { fetchReportTypes, fetchReportJobs, fetchReportData } from '../lib/reports';
 import { requireChannel } from '../lib/config';
+import { getChannelId } from '../lib/youtube';
+import { queryCache } from '../lib/cache-query';
 import { getVersion } from '../lib/version';
 
 // Tool definitions
@@ -523,10 +525,55 @@ const TOOLS: Tool[] = [
       required: [],
     },
   },
+  {
+    name: 'youtube_query_cache',
+    description: 'Run one read-only SQL query against the local per-channel report cache (offline, no API quota). Reads only archived report data, from analytics_reports / analytics_rows / analytics_rows_current. Only SELECT and WITH are allowed; one statement, capped rows and result size. The cache must already exist (build with `staqan-yt config cache status`). Use json_extract(fields, ?) for per-metric values; CSV values are stored as strings.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sql: {
+          type: 'string',
+          description: 'A single read-only SELECT or WITH query. Use plain ? placeholders for parameters.',
+        },
+        channel: {
+          type: 'string',
+          description: 'Optional channel handle (@name) or channel ID; defaults to the configured channel.',
+        },
+        params: {
+          type: 'array',
+          description: 'Values for the ? placeholders (strings, finite numbers, booleans or null).',
+          items: {},
+        },
+        limit: {
+          type: 'number',
+          description: 'Maximum rows to return (1-1000, default 100). Enforced as a hard outer cap.',
+          minimum: 1,
+          maximum: 1000,
+        },
+      },
+      required: ['sql'],
+    },
+  },
 ];
 
 // Tool handler
 async function handleToolCall(name: string, args: any) {
+  // Cache queries are offline by design: dispatch before credential loading so
+  // they work without OAuth credentials or API quota.
+  if (name === 'youtube_query_cache') {
+    const selected = args?.channel || await requireChannel(undefined);
+    const channelId = await getChannelId(selected);
+    const result = await queryCache({
+      channel: channelId,
+      sql: args?.sql,
+      params: args?.params,
+      limit: args?.limit,
+    });
+    return {
+      content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+    };
+  }
+
   const auth = await getAuthenticatedClient();
   const youtube = google.youtube({ version: 'v3', auth });
 

@@ -86,6 +86,15 @@ async function openDb(filePath: string, options?: { readonly?: boolean }): Promi
   return db;
 }
 
+/**
+ * Open an existing cache strictly read-only. Neither creates nor initializes
+ * anything. Exported for the read-only query surface; callers must validate
+ * the path themselves (queryCache resolves it through getCacheDbStats).
+ */
+export async function openCacheDbReadOnly(filePath: string): Promise<Database> {
+  return openDb(filePath, { readonly: true });
+}
+
 function initSchema(db: Database): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS meta (
