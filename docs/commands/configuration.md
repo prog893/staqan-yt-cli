@@ -89,7 +89,7 @@ staqan-yt config [action] [key] [value]
 - `set` - Set a configuration value
 - `get` - Get a specific configuration value
 - `completion` - Generate or install shell completions
-- `cache` - Maintain the per-channel cache (disposable; rebuilt from the report archive). Scoped to the selected channel. Operation is selected with a named flag: `--cache-status`, `--cache-rebuild`, or `--cache-clear`.
+- `cache <status|rebuild|clear>` - Maintain the per-channel cache (disposable; rebuilt from the report archive). Scoped to the selected channel.
 
 ### Options
 
@@ -119,13 +119,13 @@ staqan-yt config get default.channel
 staqan-yt config delete default.channel
 
 # Inspect the cache for the current channel
-staqan-yt config cache --cache-status
+staqan-yt config cache status
 
 # Rebuild the cache from the report archive (offline for a channel ID or cached handle)
-staqan-yt config cache --cache-rebuild
+staqan-yt config cache rebuild
 
 # Clear the cache (the report archive is untouched)
-staqan-yt config cache --cache-clear
+staqan-yt config cache clear
 ```
 
 ### Cache
@@ -139,13 +139,12 @@ one YouTube API lookup to resolve its ID first. It lives at
 separately from the archive at `~/.staqan-yt-cli/data/` so backing up reports
 never carries disposable files along.
 
-- `config cache --cache-status` builds the cache automatically if absent; a
-  corrupted cache is reported and never touched without an explicit command.
-- `config cache --cache-rebuild` disposes and rebuilds the whole cache. On a
-  schema change it is rebuilt automatically with an "Upgrading cache to newer
-  version" notice — caches are never migrated in place.
-- `config cache --cache-clear` removes only the cache; the report archive is
-  untouched.
+- `config cache status` builds the cache automatically if absent; a corrupted
+  cache is reported and never touched without an explicit command.
+- `config cache rebuild` disposes and rebuilds the whole cache. On a schema
+  change it is rebuilt automatically with an "Upgrading cache to newer version"
+  notice — caches are never migrated in place.
+- `config cache clear` removes only the cache; the report archive is untouched.
 
 Environment overrides (test/diagnostic seams, not relocation features):
 `STAQAN_YT_DATA_DIR` points at the report archive; `STAQAN_YT_CACHE_DIR` points

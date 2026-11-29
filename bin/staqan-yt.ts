@@ -194,9 +194,6 @@ program
   .option('--show', 'Show all configuration settings')
   .option('--install', 'Install shell completion to appropriate location')
   .option('--print', 'Print completion script to stdout')
-  .option('--cache-status', 'Show cache status for the selected channel')
-  .option('--cache-rebuild', 'Rebuild the cache from the report archive')
-  .option('--cache-clear', 'Clear the cache (report archive untouched)')
   .option('--output <format>', 'Output format: json, table, text, pretty, csv')
   .option('-v, --verbose', 'Enable verbose output with debug information')
   .action(withHelpWrapper('config', configCommand));

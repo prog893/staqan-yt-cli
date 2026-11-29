@@ -97,6 +97,8 @@ async function writeSomething(): Promise<void> {
 
 **NO positional arguments at all.**
 
+**Exception:** `config` and `cache` are command families with positional actions (`config set <key> <value>`, `config cache rebuild`, `cache clean`). This rule governs resource/API commands; those two families predate it and keep their positional grammar.
+
 ### Singular vs Plural
 
 **Singular = Single-item operations:**

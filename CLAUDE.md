@@ -235,6 +235,8 @@ The CLI uses file-based locks with PID checking to prevent concurrent writes:
 
 **🚨 RULE: Everything is a named flag. No positional arguments at all.**
 
+**Exception:** `config` and `cache` are the two command families with positional actions (e.g. `config set <key> <value>`, `config cache rebuild`, `cache clean`). This rule governs resource/API commands; do not apply it to those families.
+
 **Singular = Single-item operations:**
 ```bash
 get-video --video-id <id>        # Get ONE video

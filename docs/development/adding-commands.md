@@ -32,6 +32,8 @@ search-videos --query <text>           # Search multiple videos
 
 **🚨 RULE: Everything is a named flag. No positional arguments at all.**
 
+**Exception:** the `config` and `cache` command families use positional actions (`config set <key> <value>`, `config cache rebuild`, `cache clean`). This rule applies to resource/API commands; do not add named flags to those two families.
+
 ## Step 2: Create Command File
 
 Create `commands/your-command.ts`:
