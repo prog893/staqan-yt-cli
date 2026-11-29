@@ -5,7 +5,7 @@ import { getConfig, getConfigValue, setConfigValue, getOutputFormat, requireChan
 import { success, info, warning, CACHE_DIR, writeStdout, unlinkIfPresent } from '../lib/utils';
 import { formatData, formatJson } from '../lib/formatters';
 import { getChannelId } from '../lib/youtube';
-import { getCacheDbStats, rebuildCacheDb, deleteCacheDb, CACHE_SCHEMA_VERSION } from '../lib/cache-db';
+import { getCacheDbStats, rebuildCacheDb, deleteCacheDb, CacheCorruptedError, CACHE_SCHEMA_VERSION } from '../lib/cache-db';
 import { ConfigKey, CONFIG_KEYS, CONFIG_KEY_HELP, OutputFormat } from '../types';
 import { installCompletion, detectShell } from '../lib/completion';
 
@@ -197,7 +197,11 @@ async function configCommand(
     if (sub === 'rebuild') {
       const stats = await rebuildCacheDb(channelId);
       success(`Cache rebuilt: ${stats.reports} reports / ${stats.rows} rows`);
-      await writeStdout(formatJson(stats) + '\n');
+      await writeStdout(
+        (outputFormat === 'pretty' || outputFormat === 'json'
+          ? formatJson(stats)
+          : formatData([stats], outputFormat)) + '\n'
+      );
       return;
     }
 
@@ -207,9 +211,12 @@ async function configCommand(
     try {
       stats = await getCacheDbStats(channelId);
     } catch (err) {
-      throw new Error(
-        `Cache is corrupted; rebuild it with: staqan-yt config cache rebuild\n${(err as Error).message}`
-      );
+      if (err instanceof CacheCorruptedError) {
+        throw new Error(
+          `Cache is corrupted; rebuild it with: staqan-yt config cache rebuild\n${(err as Error).message}`
+        );
+      }
+      throw err;
     }
     if (!stats) {
       info('No cache yet; building it from the report archive');
@@ -219,7 +226,11 @@ async function configCommand(
       info(`Upgrading cache to newer version (v${CACHE_SCHEMA_VERSION})`);
       stats = await rebuildCacheDb(channelId);
     }
-    await writeStdout(formatJson(stats) + '\n');
+    await writeStdout(
+      (outputFormat === 'pretty' || outputFormat === 'json'
+        ? formatJson(stats)
+        : formatData([stats], outputFormat)) + '\n'
+    );
     return;
   }
 

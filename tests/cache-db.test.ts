@@ -188,6 +188,40 @@ describe('per-channel SQLite cache', () => {
     expect(rebuilt.schemaVersion).toBe(CACHE_SCHEMA_VERSION);
   });
 
+  it('skips a sidecar with a malformed createTime while keeping valid reports', async () => {
+    await writeReport(metaFor({ reportId: 'good' }), [`20260301,${CHANNEL},vid1,1`]);
+    await writeReport(
+      metaFor({ reportId: 'bad-create-time', createTime: {} as unknown as string }),
+      [`20260301,${CHANNEL},vid2,2`]
+    );
+
+    const stats = await rebuildCacheDb(CHANNEL);
+    expect(stats.reports).toBe(1);
+    expect(stats.rows).toBe(1);
+    const db = openStatsDb();
+    try {
+      expect((db.prepare('SELECT report_id FROM analytics_reports').all() as { report_id: string }[]))
+        .toEqual([{ report_id: 'good' }]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('propagates archive read errors instead of publishing a partial cache', async () => {
+    await writeReport(metaFor({ reportId: 'good' }), [`20260301,${CHANNEL},vid1,1`]);
+    const dir = path.join(tmpArchive, CHANNEL, 'reports', TYPE);
+    await fs.writeFile(
+      path.join(dir, 'blocked.metadata.json'),
+      JSON.stringify(metaFor({ reportId: 'blocked' })),
+      'utf-8'
+    );
+    // A directory where the CSV should be makes readFile fail with EISDIR.
+    await fs.mkdir(path.join(dir, 'blocked.csv'));
+
+    await expect(rebuildCacheDb(CHANNEL)).rejects.toThrow(/cannot read/);
+    await expect(fs.stat(getCacheDbPath(CHANNEL))).rejects.toThrow();
+  });
+
   it('raises on a corrupted cache instead of silently rebuilding or falling back', async () => {
     await writeReport(metaFor({ reportId: 'r1' }), [`20260301,${CHANNEL},vid1,1`]);
     await rebuildCacheDb(CHANNEL);

@@ -42,6 +42,14 @@ import type { ReportMetadata } from '../types';
 export const CACHE_DB_FILENAME = 'cache.sqlite';
 export const CACHE_SCHEMA_VERSION = '1';
 
+/** The cache file exists but is not a usable DB; rebuilding is the recovery. */
+export class CacheCorruptedError extends Error {
+  constructor(filePath: string, detail: string) {
+    super(`Cache at ${filePath} is corrupted: ${detail}`);
+    this.name = 'CacheCorruptedError';
+  }
+}
+
 type SqliteModule = typeof import('bun:sqlite');
 let sqliteModule: SqliteModule | null = null;
 
@@ -67,7 +75,14 @@ async function openDb(filePath: string, options?: { readonly?: boolean }): Promi
     create: !options?.readonly,
     readonly: options?.readonly ?? false,
   });
-  if (!options?.readonly) initSchema(db);
+  if (!options?.readonly) {
+    try {
+      initSchema(db);
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+  }
   return db;
 }
 
@@ -142,23 +157,27 @@ export async function getCacheDbStats(channelId: string): Promise<CacheDbStats |
   let db: Database | null = null;
   try {
     db = await openDb(filePath, { readonly: true });
-    const schemaVersion = (
-      db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value?: string } | undefined
-    )?.value ?? null;
-    // Never run table queries against an unfamiliar schema — no migrations
-    // for a disposable cache; the caller reports and rebuilds instead.
-    if (schemaVersion !== CACHE_SCHEMA_VERSION) {
-      return {
-        channelId, path: filePath, reports: 0, rows: 0, bytes: st.size,
-        builtAt: null, schemaVersion, current: false,
-      };
+    try {
+      const schemaVersion = (
+        db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value?: string } | undefined
+      )?.value ?? null;
+      // Never run table queries against an unfamiliar schema — no migrations
+      // for a disposable cache; the caller reports and rebuilds instead.
+      if (schemaVersion !== CACHE_SCHEMA_VERSION) {
+        return {
+          channelId, path: filePath, reports: 0, rows: 0, bytes: st.size,
+          builtAt: null, schemaVersion, current: false,
+        };
+      }
+      const reports = Number((db.prepare('SELECT COUNT(*) AS n FROM analytics_reports').get() as { n: number }).n);
+      const rows = Number((db.prepare('SELECT COUNT(*) AS n FROM analytics_rows').get() as { n: number }).n);
+      const builtAt = (db.prepare("SELECT value FROM meta WHERE key = 'built_at'").get() as { value?: string } | undefined)?.value ?? null;
+      return { channelId, path: filePath, reports, rows, bytes: st.size, builtAt, schemaVersion, current: true };
+    } catch (err) {
+      // Only query failures mean the file is unusable. openDb's own failures
+      // (e.g. an unavailable Bun runtime) must keep their own category.
+      throw new CacheCorruptedError(filePath, (err as Error).message);
     }
-    const reports = Number((db.prepare('SELECT COUNT(*) AS n FROM analytics_reports').get() as { n: number }).n);
-    const rows = Number((db.prepare('SELECT COUNT(*) AS n FROM analytics_rows').get() as { n: number }).n);
-    const builtAt = (db.prepare("SELECT value FROM meta WHERE key = 'built_at'").get() as { value?: string } | undefined)?.value ?? null;
-    return { channelId, path: filePath, reports, rows, bytes: st.size, builtAt, schemaVersion, current: true };
-  } catch (err) {
-    throw new Error(`Cache at ${filePath} is corrupted: ${(err as Error).message}`);
   } finally {
     if (db) db.close();
   }
@@ -188,14 +207,19 @@ interface BuiltReport {
  * Only sidecars with every NOT NULL column present are eligible. A damaged
  * sidecar with (say) channelId: null would otherwise abort the whole rebuild
  * at insert time and roll back every valid report in the same transaction.
+ * Optional fields that are bound or used for ordering are checked too: a
+ * createTime object binds as NULL and would silently mis-rank reissues.
  */
 function isUsableMetadata(m: ReportMetadata, reportId: string): boolean {
   const required = ['reportTypeId', 'channelId', 'startTime', 'endTime', 'downloadedAt', 'expiresAt'];
   if (m.reportId !== reportId) return false;
-  return required.every((key) => {
+  if (!required.every((key) => {
     const value = (m as unknown as Record<string, unknown>)[key];
     return typeof value === 'string' && value.length > 0;
-  });
+  })) return false;
+  const createTime = (m as unknown as Record<string, unknown>).createTime;
+  return createTime === undefined || createTime === null ||
+    (typeof createTime === 'string' && createTime.length > 0);
 }
 
 /**
@@ -222,21 +246,34 @@ export async function rebuildCacheDb(channelId: string): Promise<CacheDbStats> {
       .map(d => d.name);
 
     for (const typeDir of typeDirs) {
-      let files: string[] = [];
+      const dirPath = path.join(reportsDir, typeDir);
+      let files: string[];
       try {
-        files = await fs.readdir(path.join(reportsDir, typeDir));
+        files = await fs.readdir(dirPath);
       } catch (err) {
-        debug(`cache: cannot list ${typeDir}: ${(err as Error).message}`);
-        continue;
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw new Error(`Cache rebuild cannot read ${dirPath}: ${(err as Error).message}`);
       }
       for (const file of files) {
         if (!file.endsWith('.metadata.json')) continue;
         const reportId = file.slice(0, -'.metadata.json'.length);
+        let rawMeta: string;
+        let csvData: string;
         try {
-          const [rawMeta, csvData] = await Promise.all([
-            fs.readFile(path.join(reportsDir, typeDir, file), 'utf-8'),
-            fs.readFile(path.join(reportsDir, typeDir, `${reportId}.csv`), 'utf-8'),
+          [rawMeta, csvData] = await Promise.all([
+            fs.readFile(path.join(dirPath, file), 'utf-8'),
+            fs.readFile(path.join(dirPath, `${reportId}.csv`), 'utf-8'),
           ]);
+        } catch (err) {
+          // A missing file is a damaged pair to skip; an access or I/O
+          // failure must surface rather than publish a partial cache.
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+            debug(`cache: skipping ${reportId}: missing file`);
+            continue;
+          }
+          throw new Error(`Cache rebuild cannot read ${reportId} in ${dirPath}: ${(err as Error).message}`);
+        }
+        try {
           const meta = JSON.parse(rawMeta) as ReportMetadata;
           if (!isUsableMetadata(meta, reportId)) {
             debug(`cache: unusable sidecar for ${reportId}, skipped`);

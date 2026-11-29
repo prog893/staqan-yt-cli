@@ -121,7 +121,7 @@ staqan-yt config delete default.channel
 # Inspect the cache for the current channel
 staqan-yt config cache status
 
-# Rebuild the cache from the report archive (no API calls)
+# Rebuild the cache from the report archive (offline for a channel ID or cached handle)
 staqan-yt config cache rebuild
 
 # Clear the cache (the report archive is untouched)
@@ -132,8 +132,10 @@ staqan-yt config cache clear
 
 The cache is a disposable, per-channel SQLite projection of the local **report
 archive** (the archived CSV reports and their sidecars). The archive is the
-source of truth; the cache can always be rebuilt from it with no YouTube API
-calls. It lives at `~/.staqan-yt-cli/cache/<channelId>/cache.sqlite`, kept
+source of truth; the cache can be rebuilt from it offline when the selected
+channel is a channel ID or an already cached @handle. An uncached @handle needs
+one YouTube API lookup to resolve its ID first. It lives at
+`~/.staqan-yt-cli/cache/<channelId>/cache.sqlite`, kept
 separately from the archive at `~/.staqan-yt-cli/data/` so backing up reports
 never carries disposable files along.
 
