@@ -4,29 +4,38 @@ import os from 'os';
 import path from 'path';
 import { Database } from 'bun:sqlite';
 import {
-  rebuildAnalyticsDb,
-  getAnalyticsDbStats,
-  deleteAnalyticsDb,
-  getAnalyticsDbPath,
-} from '../lib/analytics-db';
+  rebuildCacheDb,
+  getCacheDbStats,
+  deleteCacheDb,
+  getCacheDbPath,
+  CACHE_SCHEMA_VERSION,
+} from '../lib/cache-db';
 import type { ReportMetadata } from '../types';
 
 const CHANNEL = 'UCanalyticstest00000000';
 const TYPE = 'channel_reach_basic_a1';
 
-let tmpRoot: string;
+let tmpArchive: string;
+let tmpCache: string;
 let previousDataDir: string | undefined;
+let previousCacheDir: string | undefined;
 
 beforeEach(async () => {
   previousDataDir = process.env.STAQAN_YT_DATA_DIR;
-  tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'staqan-analytics-db-test-'));
-  process.env.STAQAN_YT_DATA_DIR = tmpRoot;
+  previousCacheDir = process.env.STAQAN_YT_CACHE_DIR;
+  tmpArchive = await fs.mkdtemp(path.join(os.tmpdir(), 'staqan-archive-test-'));
+  tmpCache = await fs.mkdtemp(path.join(os.tmpdir(), 'staqan-cache-test-'));
+  process.env.STAQAN_YT_DATA_DIR = tmpArchive;
+  process.env.STAQAN_YT_CACHE_DIR = tmpCache;
 });
 
 afterEach(async () => {
   if (previousDataDir === undefined) delete process.env.STAQAN_YT_DATA_DIR;
   else process.env.STAQAN_YT_DATA_DIR = previousDataDir;
-  await fs.rm(tmpRoot, { recursive: true, force: true });
+  if (previousCacheDir === undefined) delete process.env.STAQAN_YT_CACHE_DIR;
+  else process.env.STAQAN_YT_CACHE_DIR = previousCacheDir;
+  await fs.rm(tmpArchive, { recursive: true, force: true });
+  await fs.rm(tmpCache, { recursive: true, force: true });
 });
 
 function metaFor(over: Partial<ReportMetadata> & { reportId: string }): ReportMetadata {
@@ -54,7 +63,7 @@ async function writeReport(
   rows: string[],
   opts?: { skipCsv?: boolean; damagedMeta?: boolean }
 ): Promise<void> {
-  const dir = path.join(tmpRoot, CHANNEL, 'reports', m.reportTypeId);
+  const dir = path.join(tmpArchive, CHANNEL, 'reports', m.reportTypeId);
   await fs.mkdir(dir, { recursive: true });
   const csv = ['date,channel_id,video_id,views', ...rows].join('\n');
   if (!opts?.skipCsv) await fs.writeFile(path.join(dir, `${m.reportId}.csv`), csv, 'utf-8');
@@ -63,29 +72,38 @@ async function writeReport(
 }
 
 function openStatsDb(): Database {
-  return new Database(getAnalyticsDbPath(CHANNEL), { readonly: true });
+  return new Database(getCacheDbPath(CHANNEL), { readonly: true });
 }
 
-describe('derived analytics database', () => {
-  it('reports no DB before a build', async () => {
-    expect(await getAnalyticsDbStats(CHANNEL)).toBeNull();
+describe('per-channel SQLite cache', () => {
+  it('lives under the cache root, never inside the report archive', async () => {
+    await writeReport(metaFor({ reportId: 'r1' }), [`20260301,${CHANNEL},vid1,1`]);
+    const stats = await rebuildCacheDb(CHANNEL);
+    const inCacheRoot = path.join(tmpCache, CHANNEL, 'cache.sqlite');
+    expect(stats.path).toBe(inCacheRoot);
+    expect(await fs.stat(inCacheRoot)).toBeTruthy();
   });
 
-  it('builds a DB from CSVs with full fields and stats', async () => {
+  it('reports no cache before a build', async () => {
+    expect(await getCacheDbStats(CHANNEL)).toBeNull();
+  });
+
+  it('builds a cache from archived reports with full fields and stats', async () => {
     await writeReport(metaFor({ reportId: 'r1' }), [
       `20260301,${CHANNEL},vid1,10`,
       `20260302,${CHANNEL},vid2,20`,
     ]);
 
-    const stats = await rebuildAnalyticsDb(CHANNEL);
+    const stats = await rebuildCacheDb(CHANNEL);
     expect(stats.reports).toBe(1);
     expect(stats.rows).toBe(2);
     expect(stats.bytes).toBeGreaterThan(0);
     expect(stats.builtAt).toBeTruthy();
+    expect(stats.current).toBe(true);
 
     const db = openStatsDb();
     try {
-      const fields = db.prepare('SELECT fields FROM rows ORDER BY date').all() as { fields: string }[];
+      const fields = db.prepare('SELECT fields FROM analytics_rows ORDER BY date').all() as { fields: string }[];
       expect(fields.map(f => JSON.parse(f.fields).views)).toEqual(['10', '20']);
       expect(JSON.parse(fields[0].fields).video_id).toBe('vid1');
     } finally {
@@ -102,13 +120,13 @@ describe('derived analytics database', () => {
       `20260301,${CHANNEL},vid1,9`,
     ]);
 
-    await rebuildAnalyticsDb(CHANNEL);
+    await rebuildCacheDb(CHANNEL);
     const db = openStatsDb();
     try {
-      expect((db.prepare('SELECT COUNT(*) n FROM reports').get() as { n: number }).n).toBe(2);
-      const current = db.prepare('SELECT report_id FROM rows_current').all() as { report_id: string }[];
+      expect((db.prepare('SELECT COUNT(*) n FROM analytics_reports').get() as { n: number }).n).toBe(2);
+      const current = db.prepare('SELECT report_id FROM analytics_rows_current').all() as { report_id: string }[];
       expect(current.map(r => r.report_id)).toEqual(['new']);
-      const views = (db.prepare("SELECT json_extract(fields, '$.views') v FROM rows_current").get() as { v: string }).v;
+      const views = (db.prepare("SELECT json_extract(fields, '$.views') v FROM analytics_rows_current").get() as { v: string }).v;
       expect(views).toBe('9');
     } finally {
       db.close();
@@ -121,34 +139,63 @@ describe('derived analytics database', () => {
     await writeReport(metaFor({ reportId: 'damaged' }), [`20260301,${CHANNEL},vid3,3`], { damagedMeta: true });
     await writeReport(metaFor({ reportId: 'orphan' }), [], { skipCsv: true });
 
-    const stats = await rebuildAnalyticsDb(CHANNEL);
+    const stats = await rebuildCacheDb(CHANNEL);
     expect(stats.reports).toBe(1);
     expect(stats.rows).toBe(1);
   });
 
   it('rebuild is idempotent and replaces prior contents', async () => {
     await writeReport(metaFor({ reportId: 'r1' }), [`20260301,${CHANNEL},vid1,1`]);
-    await rebuildAnalyticsDb(CHANNEL);
+    await rebuildCacheDb(CHANNEL);
 
     await writeReport(metaFor({ reportId: 'r2' }), [`20260302,${CHANNEL},vid2,2`]);
-    const stats = await rebuildAnalyticsDb(CHANNEL);
+    const stats = await rebuildCacheDb(CHANNEL);
 
     expect(stats.reports).toBe(2);
     const db = openStatsDb();
     try {
-      expect((db.prepare('SELECT COUNT(*) n FROM rows').get() as { n: number }).n).toBe(2);
+      expect((db.prepare('SELECT COUNT(*) n FROM analytics_rows').get() as { n: number }).n).toBe(2);
     } finally {
       db.close();
     }
   });
 
-  it('delete removes the DB but leaves the CSV archive intact', async () => {
+  it('clear removes the cache but leaves the report archive intact', async () => {
     await writeReport(metaFor({ reportId: 'r1' }), [`20260301,${CHANNEL},vid1,1`]);
-    await rebuildAnalyticsDb(CHANNEL);
+    await rebuildCacheDb(CHANNEL);
 
-    expect(await deleteAnalyticsDb(CHANNEL)).toBe(true);
-    expect(await getAnalyticsDbStats(CHANNEL)).toBeNull();
-    const csvPath = path.join(tmpRoot, CHANNEL, 'reports', TYPE, 'r1.csv');
+    expect(await deleteCacheDb(CHANNEL)).toBe(true);
+    expect(await getCacheDbStats(CHANNEL)).toBeNull();
+    const csvPath = path.join(tmpArchive, CHANNEL, 'reports', TYPE, 'r1.csv');
     expect(await fs.stat(csvPath)).toBeTruthy();
+  });
+
+  it('reports an old schema as not current; rebuild upgrades without migration', async () => {
+    await writeReport(metaFor({ reportId: 'r1' }), [`20260301,${CHANNEL},vid1,1`]);
+    await rebuildCacheDb(CHANNEL);
+
+    const db = new Database(getCacheDbPath(CHANNEL));
+    db.prepare("UPDATE meta SET value = ? WHERE key = 'schema_version'").run('0');
+    db.close();
+
+    const stats = await getCacheDbStats(CHANNEL);
+    expect(stats).not.toBeNull();
+    expect(stats!.current).toBe(false);
+    expect(stats!.schemaVersion).toBe('0');
+
+    const rebuilt = await rebuildCacheDb(CHANNEL);
+    expect(rebuilt.current).toBe(true);
+    expect(rebuilt.schemaVersion).toBe(CACHE_SCHEMA_VERSION);
+  });
+
+  it('raises on a corrupted cache instead of silently rebuilding or falling back', async () => {
+    await writeReport(metaFor({ reportId: 'r1' }), [`20260301,${CHANNEL},vid1,1`]);
+    await rebuildCacheDb(CHANNEL);
+
+    await fs.writeFile(getCacheDbPath(CHANNEL), 'not a sqlite database', 'utf-8');
+
+    await expect(getCacheDbStats(CHANNEL)).rejects.toThrow(/corrupted/);
+    // The broken file must still be there — no move, no overwrite without permission.
+    expect(await fs.stat(getCacheDbPath(CHANNEL))).toBeTruthy();
   });
 });

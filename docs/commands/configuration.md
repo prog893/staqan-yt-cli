@@ -89,6 +89,7 @@ staqan-yt config [action] [key] [value]
 - `set` - Set a configuration value
 - `get` - Get a specific configuration value
 - `completion` - Generate or install shell completions
+- `cache <status|rebuild|clear>` - Maintain the per-channel cache (disposable; rebuilt from the report archive). Scoped to the selected channel.
 
 ### Options
 
@@ -116,7 +117,36 @@ staqan-yt config get default.channel
 
 # Delete a value
 staqan-yt config delete default.channel
+
+# Inspect the cache for the current channel
+staqan-yt config cache status
+
+# Rebuild the cache from the report archive (no API calls)
+staqan-yt config cache rebuild
+
+# Clear the cache (the report archive is untouched)
+staqan-yt config cache clear
 ```
+
+### Cache
+
+The cache is a disposable, per-channel SQLite projection of the local **report
+archive** (the archived CSV reports and their sidecars). The archive is the
+source of truth; the cache can always be rebuilt from it with no YouTube API
+calls. It lives at `~/.staqan-yt-cli/cache/<channelId>/cache.sqlite`, kept
+separately from the archive at `~/.staqan-yt-cli/data/` so backing up reports
+never carries disposable files along.
+
+- `config cache status` builds the cache automatically if absent; a corrupted
+  cache is reported and never touched without an explicit command.
+- `config cache rebuild` disposes and rebuilds the whole cache. On a schema
+  change it is rebuilt automatically with an "Upgrading cache to newer version"
+  notice — caches are never migrated in place.
+- `config cache clear` removes only the cache; the report archive is untouched.
+
+Environment overrides (test/diagnostic seams, not relocation features):
+`STAQAN_YT_DATA_DIR` points at the report archive; `STAQAN_YT_CACHE_DIR` points
+at the cache root.
 
 ### Configuration Options
 

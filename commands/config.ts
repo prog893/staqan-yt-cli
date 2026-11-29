@@ -1,9 +1,11 @@
 import chalk from 'chalk';
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { getConfig, getConfigValue, setConfigValue, getOutputFormat, DEFAULT_LOCK_TIMEOUT_MS } from '../lib/config';
+import { getConfig, getConfigValue, setConfigValue, getOutputFormat, requireChannel, DEFAULT_LOCK_TIMEOUT_MS } from '../lib/config';
 import { success, info, warning, CACHE_DIR, writeStdout, unlinkIfPresent } from '../lib/utils';
-import { formatData } from '../lib/formatters';
+import { formatData, formatJson } from '../lib/formatters';
+import { getChannelId } from '../lib/youtube';
+import { getCacheDbStats, rebuildCacheDb, deleteCacheDb, CACHE_SCHEMA_VERSION } from '../lib/cache-db';
 import { ConfigKey, CONFIG_KEYS, CONFIG_KEY_HELP, OutputFormat } from '../types';
 import { installCompletion, detectShell } from '../lib/completion';
 
@@ -173,6 +175,54 @@ async function configCommand(
     return;
   }
 
+  // Handle 'cache' action — maintenance for the disposable per-channel cache.
+  // Scoped to the selected channel's ID; no flags needed.
+  if (action === 'cache') {
+    const sub = key ?? 'status';
+    if (!['status', 'rebuild', 'clear'].includes(sub)) {
+      throw new Error(
+        `Unknown cache action: ${sub}\n` +
+        'Usage: staqan-yt config cache <status|rebuild|clear>'
+      );
+    }
+
+    const channelId = await getChannelId(await requireChannel());
+
+    if (sub === 'clear') {
+      const deleted = await deleteCacheDb(channelId);
+      success(deleted ? 'Cache cleared (report archive untouched)' : 'No cache to clear');
+      return;
+    }
+
+    if (sub === 'rebuild') {
+      const stats = await rebuildCacheDb(channelId);
+      success(`Cache rebuilt: ${stats.reports} reports / ${stats.rows} rows`);
+      await writeStdout(formatJson(stats) + '\n');
+      return;
+    }
+
+    // status: an absent cache is normal and is built from the report archive;
+    // a broken one is reported and never touched without the user's command.
+    let stats;
+    try {
+      stats = await getCacheDbStats(channelId);
+    } catch (err) {
+      throw new Error(
+        `Cache is corrupted; rebuild it with: staqan-yt config cache rebuild\n${(err as Error).message}`
+      );
+    }
+    if (!stats) {
+      info('No cache yet; building it from the report archive');
+      stats = await rebuildCacheDb(channelId);
+    }
+    if (!stats.current) {
+      info(`Upgrading cache to newer version (v${CACHE_SCHEMA_VERSION})`);
+      stats = await rebuildCacheDb(channelId);
+    }
+    await writeStdout(formatJson(stats) + '\n');
+    return;
+  }
+
   // Invalid action
   throw new Error(
     `Unknown action: ${action}\n` +
@@ -180,7 +230,8 @@ async function configCommand(
     '  staqan-yt config list              - Show all configuration\n' +
     '  staqan-yt config set <key> <value> - Set a configuration value\n' +
     '  staqan-yt config get <key>         - Get a configuration value\n' +
-    '  staqan-yt config completion <bash|zsh|auto> [--install|--print]'
+    '  staqan-yt config completion <bash|zsh|auto> [--install|--print]\n' +
+    '  staqan-yt config cache <status|rebuild|clear> - Maintain the local cache'
   );
 }
 
