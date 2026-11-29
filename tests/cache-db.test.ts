@@ -218,6 +218,30 @@ describe('per-channel SQLite cache', () => {
     }
   });
 
+  it('skips a reissue with a string isComplete so it cannot become the newest row', async () => {
+    // CodeRabbit finding: isComplete: "false" bypasses the `=== false`
+    // rejection. A malformed newer reissue must not displace a valid older
+    // report in analytics_rows_current.
+    const window = { startTime: '2026-03-01T08:00:00Z', endTime: '2026-03-02T08:00:00Z' };
+    await writeReport(metaFor({ reportId: 'older', ...window, createTime: '2026-03-03T00:00:00Z' }), [
+      `20260301,${CHANNEL},vid1,5`,
+    ]);
+    await writeReport(metaFor({
+      reportId: 'malformed-newer', ...window,
+      createTime: '2026-03-05T00:00:00Z', isComplete: 'false' as unknown as boolean,
+    }), [`20260301,${CHANNEL},vid1,9`]);
+
+    const stats = await rebuildCacheDb(CHANNEL);
+    expect(stats.reports).toBe(1);
+    const db = openStatsDb();
+    try {
+      const current = db.prepare('SELECT report_id FROM analytics_rows_current').all() as { report_id: string }[];
+      expect(current.map(r => r.report_id)).toEqual(['older']);
+    } finally {
+      db.close();
+    }
+  });
+
   it('propagates archive read errors instead of publishing a partial cache', async () => {
     await writeReport(metaFor({ reportId: 'good' }), [`20260301,${CHANNEL},vid1,1`]);
     const dir = path.join(tmpArchive, CHANNEL, 'reports', TYPE);

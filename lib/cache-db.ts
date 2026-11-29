@@ -217,9 +217,15 @@ function isUsableMetadata(m: ReportMetadata, reportId: string): boolean {
     const value = (m as unknown as Record<string, unknown>)[key];
     return typeof value === 'string' && value.length > 0;
   })) return false;
-  const createTime = (m as unknown as Record<string, unknown>).createTime;
-  return createTime === undefined || createTime === null ||
-    (typeof createTime === 'string' && createTime.length > 0);
+  const raw = m as unknown as Record<string, unknown>;
+  const createTime = raw.createTime;
+  if (!(createTime === undefined || createTime === null ||
+    (typeof createTime === 'string' && createTime.length > 0))) return false;
+  // isComplete must be a real boolean or absent. A string "false" would
+  // bypass the `=== false` rejection below and let an incomplete reissue
+  // become the newest row. Absent stays valid for reconstructed sidecars.
+  const isComplete = raw.isComplete;
+  return isComplete === undefined || isComplete === null || typeof isComplete === 'boolean';
 }
 
 /**
