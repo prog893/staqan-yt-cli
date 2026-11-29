@@ -219,6 +219,18 @@ staqan-yt-cli/
 - Stale lock detection
 - Timeout handling
 
+**`lib/cache.ts` / `lib/cache-db.ts`**: Report cache
+- The archived CSVs and sidecars under `data/<channelId>/reports/` are the
+  source of truth; `cache.sqlite` is the primary index and `cache-index.json`
+  is written on save only as a downgrade mirror for older binaries.
+- `loadCacheIndex()` converts `analytics_reports` rows into cache entries when
+  a current cache exists; an absent cache uses the JSON mirror silently,
+  while stale or corrupt ones warn and fall back. Recovery is an offline
+  `rebuildCacheDb()` from the
+  archive, never an in-place migration.
+- `STAQAN_YT_CACHE_DIR` points at the disposable cache root (test seam,
+  normally `~/.staqan-yt-cli/cache`).
+
 ## Configuration Management
 
 ### Config File Location

@@ -447,7 +447,14 @@ export interface CacheIndexEntry {
   createTime?: string;
   downloadedAt: string;       // ISO 8601 timestamp
   expiresAt: string;          // ISO 8601 timestamp
-  fileSize: number;           // bytes
+  /**
+   * Bytes of the archived CSV. Present for entries written by this CLI or
+   * read from the JSON downgrade mirror. Entries converted from the SQLite
+   * index omit it when the mirror has no copy: `analytics_reports` has no
+   * file_size column. The only consumer recomputes it from the CSV rather
+   * than accepting a made-up number.
+   */
+  fileSize?: number;
   row_count?: number;         // Optional: for verification
 }
 
