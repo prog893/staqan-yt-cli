@@ -56,6 +56,9 @@ interface ConfigOptions {
   install?: boolean;
   print?: boolean;
   output?: OutputFormat;
+  cacheStatus?: boolean;
+  cacheRebuild?: boolean;
+  cacheClear?: boolean;
 }
 
 /**
@@ -176,15 +179,17 @@ async function configCommand(
   }
 
   // Handle 'cache' action — maintenance for the disposable per-channel cache.
-  // Scoped to the selected channel's ID; no flags needed.
+  // Scoped to the selected channel's ID. Operations are named flags, never
+  // positional: see docs/development/architecture.md.
   if (action === 'cache') {
-    const sub = key ?? 'status';
-    if (!['status', 'rebuild', 'clear'].includes(sub)) {
-      throw new Error(
-        `Unknown cache action: ${sub}\n` +
-        'Usage: staqan-yt config cache <status|rebuild|clear>'
-      );
+    const selected = [options?.cacheStatus, options?.cacheRebuild, options?.cacheClear]
+      .filter(Boolean).length;
+    if (selected > 1) {
+      throw new Error('Use only one cache operation flag at a time.');
     }
+    const sub = options?.cacheRebuild ? 'rebuild'
+      : options?.cacheClear ? 'clear'
+      : 'status';
 
     const channelId = await getChannelId(await requireChannel());
 
@@ -213,7 +218,7 @@ async function configCommand(
     } catch (err) {
       if (err instanceof CacheCorruptedError) {
         throw new Error(
-          `Cache is corrupted; rebuild it with: staqan-yt config cache rebuild\n${(err as Error).message}`
+          `Cache is corrupted; rebuild it with: staqan-yt config cache --rebuild\n${(err as Error).message}`
         );
       }
       throw err;
@@ -242,7 +247,7 @@ async function configCommand(
     '  staqan-yt config set <key> <value> - Set a configuration value\n' +
     '  staqan-yt config get <key>         - Get a configuration value\n' +
     '  staqan-yt config completion <bash|zsh|auto> [--install|--print]\n' +
-    '  staqan-yt config cache <status|rebuild|clear> - Maintain the local cache'
+    '  staqan-yt config cache [--status|--rebuild|--clear] - Maintain the local cache'
   );
 }
 
