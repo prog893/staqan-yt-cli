@@ -88,6 +88,17 @@ describe('per-channel SQLite cache', () => {
     expect(await getCacheDbStats(CHANNEL)).toBeNull();
   });
 
+  it('builds an empty cache when the channel has no reports directory yet', async () => {
+    // First-run state: no archive directory exists. Rebuild must treat ENOENT
+    // as an empty archive, not fail with a raw filesystem error.
+    await expect(fs.stat(path.join(tmpArchive, CHANNEL, 'reports'))).rejects.toThrow();
+
+    const stats = await rebuildCacheDb(CHANNEL);
+    expect(stats.reports).toBe(0);
+    expect(stats.rows).toBe(0);
+    expect(stats.current).toBe(true);
+  });
+
   it('builds a cache from archived reports with full fields and stats', async () => {
     await writeReport(metaFor({ reportId: 'r1' }), [
       `20260301,${CHANNEL},vid1,10`,

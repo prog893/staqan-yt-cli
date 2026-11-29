@@ -241,9 +241,19 @@ export async function rebuildCacheDb(channelId: string): Promise<CacheDbStats> {
   let db: Database | null = null;
   let published = false;
   try {
-    const typeDirs = (await fs.readdir(reportsDir, { withFileTypes: true }))
-      .filter(d => d.isDirectory())
-      .map(d => d.name);
+    // A channel with no archived reports has no reports directory yet; that
+    // is a normal first-run state, not a failed rebuild. Other errors (e.g.
+    // EACCES) must still surface rather than publish an empty cache.
+    let typeDirs: string[] = [];
+    try {
+      typeDirs = (await fs.readdir(reportsDir, { withFileTypes: true }))
+        .filter(d => d.isDirectory())
+        .map(d => d.name);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error(`Cache rebuild cannot read ${reportsDir}: ${(err as Error).message}`);
+      }
+    }
 
     for (const typeDir of typeDirs) {
       const dirPath = path.join(reportsDir, typeDir);
