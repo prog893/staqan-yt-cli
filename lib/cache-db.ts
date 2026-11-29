@@ -35,9 +35,9 @@
 import { promises as fs, type Stats } from 'fs';
 import path from 'path';
 import type { Database } from 'bun:sqlite';
-import { debug, getCacheDir } from './utils';
+import { debug, warning, getCacheDir } from './utils';
 import { getDataDir, parseCsvAndExtractRange, compareInstants } from './cache';
-import type { ReportMetadata } from '../types';
+import type { CacheIndexEntry, ReportMetadata } from '../types';
 
 export const CACHE_DB_FILENAME = 'cache.sqlite';
 export const CACHE_SCHEMA_VERSION = '1';
@@ -183,8 +183,257 @@ export async function getCacheDbStats(channelId: string): Promise<CacheDbStats |
   }
 }
 
+/** A report as the cache index sees it; fileSize is intentionally absent. */
+export interface CacheDbIndexEntry {
+  reportId: string;
+  reportTypeId: string;
+  channelId: string;
+  startTime: string;
+  endTime: string;
+  createTime?: string;
+  downloadedAt: string;
+  expiresAt: string;
+  row_count: number;
+}
+
+/** Cheap classification used by the index loader; no row counts. */
+export type CacheDbIndexRead =
+  | { state: 'absent' }
+  | { state: 'stale'; schemaVersion: string | null }
+  | { state: 'current'; entries: CacheDbIndexEntry[]; builtAt: string | null };
+
+/**
+ * Read the report list from the cache, classifying absence and staleness.
+ *
+ * `analytics_reports` has no file_size column, so callers take fileSize from
+ * the JSON downgrade mirror (or leave it absent, never guessed). Unlike
+ * getCacheDbStats() this never counts analytics_rows: loadCacheIndex() runs
+ * on every query, and a COUNT(*) over millions of rows there would be a
+ * needless regression. A schema mismatch is reported as stale, never read.
+ */
+export async function readCacheDbIndex(channelId: string): Promise<CacheDbIndexRead> {
+  const filePath = getCacheDbPath(channelId);
+  try {
+    await fs.stat(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'absent' };
+    throw new Error(`Cache at ${filePath} cannot be inspected: ${(err as Error).message}`);
+  }
+
+  let db: Database | null = null;
+  try {
+    db = await openDb(filePath, { readonly: true });
+    const version = (
+      db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get() as { value?: string } | undefined
+    )?.value ?? null;
+    if (version !== CACHE_SCHEMA_VERSION) {
+      return { state: 'stale', schemaVersion: version };
+    }
+    const rows = db.prepare(`
+      SELECT report_id, report_type_id, channel_id, start_time, end_time,
+             create_time, downloaded_at, expires_at, row_count
+      FROM analytics_reports ORDER BY report_id
+    `).all() as {
+      report_id: string; report_type_id: string; channel_id: string;
+      start_time: string; end_time: string; create_time: string | null;
+      downloaded_at: string; expires_at: string; row_count: number;
+    }[];
+    const builtAt = (
+      db.prepare("SELECT value FROM meta WHERE key = 'built_at'").get() as { value?: string } | undefined
+    )?.value ?? null;
+    return {
+      state: 'current',
+      builtAt,
+      entries: rows.map(r => ({
+        reportId: r.report_id,
+        reportTypeId: r.report_type_id,
+        channelId: r.channel_id,
+        startTime: r.start_time,
+        endTime: r.end_time,
+        createTime: r.create_time ?? undefined,
+        downloadedAt: r.downloaded_at,
+        expiresAt: r.expires_at,
+        row_count: r.row_count,
+      })),
+    };
+  } catch (err) {
+    if (err instanceof CacheCorruptedError) throw err;
+    throw new CacheCorruptedError(filePath, (err as Error).message);
+  } finally {
+    if (db) db.close();
+  }
+}
+
+/** Recompute is_newest after a report is added or removed from a window. */
+function refreshNewestForWindow(
+  db: Database,
+  reportTypeId: string,
+  startTime: string,
+  endTime: string
+): void {
+  const rows = db.prepare(`
+    SELECT report_id AS id, create_time AS createTime,
+           expires_at AS expiresAt, downloaded_at AS downloadedAt
+    FROM analytics_reports
+    WHERE report_type_id = ? AND start_time = ? AND end_time = ?
+  `).all(reportTypeId, startTime, endTime) as {
+    id: string; createTime: string | null; expiresAt: string; downloadedAt: string;
+  }[];
+  if (rows.length === 0) return;
+
+  let winner = rows[0];
+  for (const row of rows.slice(1)) {
+    if (isNewer(row, winner)) winner = row;
+  }
+  db.prepare(`
+    UPDATE analytics_reports
+    SET is_newest = CASE WHEN report_id = ? THEN 1 ELSE 0 END
+    WHERE report_type_id = ? AND start_time = ? AND end_time = ?
+  `).run(winner.id, reportTypeId, startTime, endTime);
+}
+
+/**
+ * Add freshly downloaded reports to an existing current cache.
+ *
+ * The SQLite index is primary, so a run that wrote only the JSON mirror would
+ * hide its own downloads from the next run. A cache that is absent, stale or
+ * corrupt is left alone (and never created from a partial entry set): in that
+ * case the JSON mirror stays the working index, as it did before SQLite
+ * existed. CSV rows are indexed from the archive too, so the DB remains a
+ * complete projection rather than a list of report ids.
+ *
+ * Returns true when the cache was updated.
+ */
+/**
+ * Path components derived from API responses or sidecars must never be able
+ * to escape the archive root. Both report IDs and report type IDs observed on
+ * the live archive are alphanumeric/underscore/hyphen only; everything else
+ * (separators, `..`, absolute paths, control characters) is rejected.
+ */
+const SAFE_PATH_COMPONENT_RE = /^[A-Za-z0-9_-]+$/;
+
+function isSafePathComponent(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 200 &&
+    SAFE_PATH_COMPONENT_RE.test(value);
+}
+
+export async function syncCacheDbIndexEntries(
+  channelId: string,
+  entries: CacheIndexEntry[]
+): Promise<boolean> {
+  if (entries.length === 0) return false;
+  const stats = await getCacheDbStats(channelId);
+  if (!stats || !stats.current) return false;
+
+  // Filter before any filesystem or SQL use. An unsafe component is a damaged
+  // or hostile sidecar, not a report we should index or even name in the DB.
+  const safeEntries = entries.filter((entry) => {
+    const ok = isSafePathComponent(entry.reportTypeId) && isSafePathComponent(entry.reportId);
+    if (!ok) {
+      warning(`Cache index skipped an entry with an unsafe path component; rebuild with: staqan-yt config cache rebuild`);
+    }
+    return ok;
+  });
+  if (safeEntries.length === 0) return false;
+
+  const csvRows = new Map<string, { fields: Record<string, string>[]; date: string }>();
+  for (const entry of safeEntries) {
+    const csvPath = path.join(getDataDir(), channelId, 'reports', entry.reportTypeId, `${entry.reportId}.csv`);
+    try {
+      const parsed = parseCsvAndExtractRange(await fs.readFile(csvPath, 'utf-8'));
+      csvRows.set(entry.reportId, { fields: parsed.data, date: parsed.minDate });
+    } catch (err) {
+      debug(`cache: cannot index rows for ${entry.reportId}: ${(err as Error).message}`);
+    }
+  }
+
+  const db = await openDb(getCacheDbPath(channelId));
+  try {
+    const insertReport = db.prepare(`
+      INSERT INTO analytics_reports(
+        report_id, report_type_id, channel_id, start_time, end_time,
+        create_time, downloaded_at, expires_at, row_count, is_newest
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+      ON CONFLICT(report_id) DO UPDATE SET
+        report_type_id = excluded.report_type_id,
+        channel_id = excluded.channel_id,
+        start_time = excluded.start_time,
+        end_time = excluded.end_time,
+        create_time = excluded.create_time,
+        downloaded_at = excluded.downloaded_at,
+        expires_at = excluded.expires_at,
+        row_count = excluded.row_count
+    `);
+    const insertRow = db.prepare(`
+      INSERT INTO analytics_rows(report_id, report_type_id, date, video_id, channel_id, playlist_id, fields)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    const windows = new Set<string>();
+
+    db.transaction(() => {
+      for (const entry of entries) {
+        insertReport.run(
+          entry.reportId, entry.reportTypeId, entry.channelId,
+          entry.startTime, entry.endTime, entry.createTime ?? null,
+          entry.downloadedAt, entry.expiresAt, entry.row_count ?? 0
+        );
+        const parsed = csvRows.get(entry.reportId);
+        const alreadyIndexed = db.prepare('SELECT 1 FROM analytics_rows WHERE report_id = ? LIMIT 1')
+          .get(entry.reportId);
+        if (parsed && !alreadyIndexed) {
+          for (const row of parsed.fields) {
+            insertRow.run(
+              entry.reportId, entry.reportTypeId, row.date ?? parsed.date,
+              row.video_id ?? null, row.channel_id ?? entry.channelId,
+              row.playlist_id ?? null, JSON.stringify(row)
+            );
+          }
+        }
+        windows.add(`${entry.reportTypeId}\u0000${entry.startTime}\u0000${entry.endTime}`);
+      }
+      for (const key of windows) {
+        const [reportTypeId, startTime, endTime] = key.split('\u0000');
+        refreshNewestForWindow(db, reportTypeId, startTime, endTime);
+      }
+    })();
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
+/** Remove a report from an existing current cache. Returns true when done. */
+export async function deleteCacheDbReport(channelId: string, reportId: string): Promise<boolean> {
+  const stats = await getCacheDbStats(channelId);
+  if (!stats || !stats.current) return false;
+
+  const db = await openDb(getCacheDbPath(channelId));
+  try {
+    const windows = db.prepare(`
+      SELECT report_type_id, start_time, end_time FROM analytics_reports WHERE report_id = ?
+    `).all(reportId) as { report_type_id: string; start_time: string; end_time: string }[];
+    db.transaction(() => {
+      db.prepare('DELETE FROM analytics_rows WHERE report_id = ?').run(reportId);
+      db.prepare('DELETE FROM analytics_reports WHERE report_id = ?').run(reportId);
+      for (const w of windows) {
+        refreshNewestForWindow(db, w.report_type_id, w.start_time, w.end_time);
+      }
+    })();
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
+/** The ordering fields shared by sidecars, DB rows and index entries. */
+interface RankInfo {
+  createTime?: string | null;
+  expiresAt: string;
+  downloadedAt: string;
+}
+
 /** Newest-wins ordering, mirroring cache.ts pickNewestPerWindow/isNewerReport. */
-function isNewer(a: ReportMetadata, b: ReportMetadata): boolean {
+function isNewer(a: RankInfo, b: RankInfo): boolean {
   if (a.createTime && b.createTime) {
     const byCreate = compareInstants(a.createTime, b.createTime);
     if (byCreate !== 0) return byCreate > 0;

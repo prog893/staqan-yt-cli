@@ -139,6 +139,19 @@ one YouTube API lookup to resolve its ID first. It lives at
 separately from the archive at `~/.staqan-yt-cli/data/` so backing up reports
 never carries disposable files along.
 
+- Per-channel `cache-index.json` is a **downgrade mirror**, not the primary
+  index. It is still written on every cache save so an older binary can read
+  reports downloaded by this one; queries use `cache.sqlite` whenever a
+  current cache exists. An absent cache keeps the JSON behaviour silently;
+  a stale (older schema) or unreadable one warns and falls back to the JSON
+  index with its previous behaviour. Recovery is `staqan-yt config cache rebuild`, which
+  recreates the SQLite cache from the archive offline; `config cache clear`
+  removes only SQLite and leaves both the archive and the mirror intact.
+- SQLite's `analytics_reports` stores report identity, window, `createTime`,
+  `row_count` and timestamps but no byte count. `fileSize` comes from the JSON
+  mirror when present; when the mirror has no copy, the field is left absent
+  rather than guessed, and a sidecar rebuild measures it from the CSV.
+
 - `config cache status` builds the cache automatically if absent; a corrupted
   cache is reported and never touched without an explicit command.
 - `config cache rebuild` disposes and rebuilds the whole cache. On a schema
@@ -532,9 +545,11 @@ staqan-yt mcp
 ├── credentials.json    # OAuth client credentials (you create)
 ├── token.json          # Authentication token (auto-generated)
 ├── config.json         # Your configuration
-└── data/               # Cached report data
-    ├── cache-index.json
-    └── reports/         # Cached reports by type
+├── data/<channelId>/   # Report archive (source of truth)
+│   ├── cache-index.json  # Downgrade mirror of the index
+│   └── reports/          # Cached reports by type (CSV + sidecars)
+└── cache/<channelId>/
+    └── cache.sqlite      # Primary index, disposable projection of the archive
 ```
 
 ## Security Notes

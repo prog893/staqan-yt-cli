@@ -68,9 +68,13 @@ function isCacheIndexEntry(entry: unknown): entry is CacheIndexEntry {
 }
 
 /**
- * Load per-channel cache index
+ * Read the JSON index with its long-standing absence/damage behaviour.
+ *
+ * Kept separate from the public loader so the SQLite-primary path cannot
+ * accidentally treat the downgrade mirror as authoritative: this returns
+ * only what the mirror itself says, warnings included.
  */
-export async function loadCacheIndex(channelId: string, channelHandle?: string): Promise<CacheIndex> {
+async function loadCacheIndexFromJson(channelId: string, channelHandle?: string): Promise<CacheIndex> {
   await ensureCacheDir(channelId);
 
   const indexPath = getChannelCacheIndexPath(channelId);
@@ -122,12 +126,135 @@ export async function loadCacheIndex(channelId: string, channelHandle?: string):
 }
 
 /**
+ * Load the per-channel index for queries and fetches.
+ *
+ * A current SQLite cache is primary: its analytics_reports rows are converted
+ * into the same CacheIndexEntry shape consumers already use. The JSON index
+ * is a downgrade mirror written on every save so an older binary can still
+ * read the archive; it is never used to decide which reports exist while a
+ * current cache is present. Absent/stale/corrupt caches fall back to the
+ * mirror with the previous behaviour and an explicit warning — damage is
+ * reported, not quietly turned into a fresh cache.
+ *
+ * `analytics_reports` has no file_size column. fileSize is taken from the
+ * mirror entry for that report when available; otherwise it stays absent
+ * (the only consumer recomputes it from the CSV) rather than being invented.
+ */
+export async function loadCacheIndex(channelId: string, channelHandle?: string): Promise<CacheIndex> {
+  const fromJson = await loadCacheIndexFromJson(channelId, channelHandle);
+
+  try {
+    // Lazy import: cache-db opens bun:sqlite on demand, and cache.ts is also
+    // loaded by tooling that does not run under Bun.
+    const { readCacheDbIndex } = await import('./cache-db');
+    const dbIndex = await readCacheDbIndex(channelId);
+
+    // No cache is the normal state for an older installation: keep the JSON
+    // behaviour exactly as it was, including silence on first run.
+    if (dbIndex.state === 'absent') return fromJson;
+
+    if (dbIndex.state === 'stale') {
+      warning(`SQLite cache is stale (schema v${dbIndex.schemaVersion ?? 'unknown'}); using cache-index.json.`);
+      warning(`  To rebuild: staqan-yt config cache rebuild`);
+      return fromJson;
+    }
+
+    const fileSizes = new Map<string, number>();
+    for (const entry of fromJson.entries) {
+      if (typeof entry.fileSize === 'number') fileSizes.set(entry.reportId, entry.fileSize);
+    }
+    const entries: CacheIndexEntry[] = dbIndex.entries.map(row => {
+      const fileSize = fileSizes.get(row.reportId);
+      return {
+        reportId: row.reportId,
+        reportTypeId: row.reportTypeId,
+        channelId: row.channelId,
+        startTime: row.startTime,
+        endTime: row.endTime,
+        ...(row.createTime ? { createTime: row.createTime } : {}),
+        downloadedAt: row.downloadedAt,
+        expiresAt: row.expiresAt,
+        ...(fileSize === undefined ? {} : { fileSize }),
+        ...(row.row_count === undefined ? {} : { row_count: row.row_count }),
+      };
+    });
+    debug(`Cache index loaded from SQLite: ${entries.length} entries (JSON kept as downgrade mirror)`);
+    return {
+      version: CACHE_INDEX_VERSION,
+      lastUpdated: dbIndex.builtAt ?? fromJson.lastUpdated,
+      entries,
+    };
+  } catch (err) {
+    warning(`SQLite cache unreadable, using cache-index.json instead: ${(err as Error).message}`);
+    warning(`  To rebuild: staqan-yt config cache rebuild`);
+    return fromJson;
+  }
+}
+
+/** Keep an existing SQLite index in step with entries written by this run. */
+async function syncSqliteEntries(channelId: string, entries: CacheIndexEntry[]): Promise<void> {
+  if (entries.length === 0) return;
+  try {
+    const { syncCacheDbIndexEntries } = await import('./cache-db');
+    await syncCacheDbIndexEntries(channelId, entries);
+  } catch (err) {
+    warning(`SQLite cache index was not updated: ${(err as Error).message}`);
+    warning(`  JSON downgrade mirror was written; rebuild with: staqan-yt config cache rebuild`);
+  }
+}
+
+/** Drop an entry from an existing SQLite index when its archive file is removed. */
+async function unsyncSqliteEntry(channelId: string, reportId: string): Promise<void> {
+  try {
+    const { deleteCacheDbReport } = await import('./cache-db');
+    await deleteCacheDbReport(channelId, reportId);
+  } catch (err) {
+    warning(`SQLite cache index was not updated: ${(err as Error).message}`);
+    warning(`  JSON downgrade mirror was written; rebuild with: staqan-yt config cache rebuild`);
+  }
+}
+
+/**
+ * Copy fileSize into mirror entries that came from SQLite, where it is not
+ * stored. The sidecar is the archive's own record of the byte count and is
+ * read only for entries that lack it; an unreadable sidecar leaves it absent.
+ */
+async function withSidecarFileSizes(
+  channelId: string,
+  entries: CacheIndexEntry[]
+): Promise<CacheIndexEntry[]> {
+  const missing = entries.filter(entry => typeof entry.fileSize !== 'number');
+  if (missing.length === 0) return entries;
+
+  const sizes = new Map<string, number>();
+  await Promise.all(missing.map(async (entry) => {
+    const result = await loadReportMetadataResult(channelId, entry.reportId, entry.reportTypeId);
+    if (result.status === 'ok' && typeof result.metadata.fileSize === 'number') {
+      sizes.set(entry.reportId, result.metadata.fileSize);
+    }
+  }));
+  return entries.map(entry => {
+    const size = sizes.get(entry.reportId);
+    return size === undefined ? entry : { ...entry, fileSize: size };
+  });
+}
+
+/**
  * Save per-channel cache index
+ *
+ * This file is now a DOWNGRADE MIRROR, not the primary index. It is still
+ * written in full on every save so an older binary can pick up where a newer
+ * one left off; SQLite updates happen alongside it in add/remove/flush.
  */
 export async function saveCacheIndex(channelId: string, index: CacheIndex): Promise<void> {
   await ensureCacheDir(channelId);
   index.lastUpdated = new Date().toISOString();
-  await fs.writeFile(getChannelCacheIndexPath(channelId), JSON.stringify(index, null, 2), 'utf-8');
+  const entries = await withSidecarFileSizes(channelId, index.entries);
+  await fs.writeFile(
+    getChannelCacheIndexPath(channelId),
+    JSON.stringify({ ...index, entries }, null, 2),
+    'utf-8'
+  );
 }
 
 /**
@@ -144,6 +271,7 @@ export async function addCacheEntry(channelId: string, entry: CacheIndexEntry): 
   }
 
   await saveCacheIndex(channelId, index);
+  await syncSqliteEntries(channelId, [entry]);
   debug(`Added cache entry: ${entry.reportId}`);
 }
 
@@ -154,6 +282,7 @@ export async function removeCacheEntry(channelId: string, reportId: string): Pro
   const index = await loadCacheIndex(channelId);
   index.entries = index.entries.filter(e => e.reportId !== reportId);
   await saveCacheIndex(channelId, index);
+  await unsyncSqliteEntry(channelId, reportId);
   debug(`Removed cache entry: ${reportId}`);
 }
 
@@ -416,8 +545,10 @@ export async function rebuildReportMetadata(
 
   const { csv: csvPath } = getReportPaths(channelId, reportId, reportTypeId);
   let parsed: ReturnType<typeof parseCsvAndExtractRange>;
+  let csvData: string;
   try {
-    parsed = parseCsvAndExtractRange(await fs.readFile(csvPath, 'utf-8'));
+    csvData = await fs.readFile(csvPath, 'utf-8');
+    parsed = parseCsvAndExtractRange(csvData);
   } catch (err) {
     debug(`Cannot rebuild metadata for ${reportId}: ${(err as Error).message}`);
     return null;
@@ -432,7 +563,10 @@ export async function rebuildReportMetadata(
     createTime: entry.createTime,
     downloadedAt: entry.downloadedAt,
     expiresAt: entry.expiresAt,
-    fileSize: entry.fileSize,
+    // SQLite has no file_size column, so an entry read from the primary index
+    // may have no mirror copy. The download path used csvData.length; use the
+    // same measurement rather than a guessed number.
+    fileSize: entry.fileSize ?? csvData.length,
     row_count: entry.row_count,
     columns: parsed.headers,
     startTimeActual: parsed.minDate,
@@ -657,12 +791,14 @@ export async function flushStagedEntries(
   if (staged.size === 0) return;
 
   const index = await loadCacheIndex(channelId);
+  const added = [...staged.values()];
   for (const [reportId, entry] of staged) {
     const existingIndex = index.entries.findIndex((e) => e.reportId === reportId);
     if (existingIndex >= 0) index.entries[existingIndex] = entry;
     else index.entries.push(entry);
   }
   await saveCacheIndex(channelId, index);
+  await syncSqliteEntries(channelId, added);
   debug(`Flushed cache index with ${index.entries.length} entries`);
   staged.clear();
 }
