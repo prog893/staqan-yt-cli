@@ -682,6 +682,48 @@ Analytics API quota usage:
 - **get-channel-analytics**: 1 unit per request
 - **get-channel-search-terms**: 1 unit per request
 
+## Querying the Local Cache Offline
+
+The MCP tool `youtube_query_cache` runs one read-only SQL query against the
+per-channel cache built by `staqan-yt config cache status`. It needs no OAuth
+credentials and no API quota: the data comes from the archived CSV reports.
+
+**Build the cache first** (absent or stale caches are reported, never built by
+a query):
+
+```bash
+staqan-yt config cache status
+```
+
+Then ask an agent a question such as "query the cache for total views by day
+in March". The tool takes:
+
+- `sql` (required): one `SELECT` or `WITH` statement.
+- `params`: values for plain `?` placeholders (strings, finite numbers,
+  booleans, null). Named parameters are not supported.
+- `limit`: 1–1000, default 100. A hard outer cap is applied even if the query
+  has its own `LIMIT`.
+- `channel`: optional handle or channel ID; defaults to the configured one.
+
+Available tables: `analytics_reports` (one row per archived report), `analytics_rows`
+(all rows), and `analytics_rows_current` (only the newest reissue per report
+window, so aggregations do not double-count corrected reports). Per-metric
+values live in the `fields` JSON column — use `json_extract(fields, '$.views')`.
+Values archived from CSV are **strings**, so cast before numeric aggregation:
+
+```sql
+SELECT date, SUM(CAST(json_extract(fields, '$.views') AS INTEGER)) AS views
+FROM analytics_rows_current
+WHERE report_type_id = ?
+GROUP BY date ORDER BY date
+```
+
+**Safety limits:** one statement only, `SELECT`/`WITH` only, an allowlist of
+read-only functions, parameter and result-size caps, and a read-only SQLite
+connection. Writes, `ATTACH`, `PRAGMA` changes, file-access functions and
+chained statements are rejected. See
+[security guide](../development/security-guide.md#read-only-cache-sql).
+
 ## Notes
 
 - **Authentication required** - Must authenticate with analytics scope

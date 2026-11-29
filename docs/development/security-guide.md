@@ -186,6 +186,33 @@ if (!title) {
 }
 ```
 
+### Read-only cache SQL
+
+The `youtube_query_cache` MCP tool accepts SQL from an agent. That is the most
+sensitive input surface in the CLI, so it has two independent layers of defense:
+
+1. **Structural validation** (`lib/cache-query.ts`). SQL is tokenized so that
+   keywords inside string literals are not mistaken for statements. Exactly one
+   statement is allowed; Bun's `prepare()` silently ignores everything after
+   the first `;`, so checking only a `SELECT`/`WITH` prefix would let
+   `SELECT 1; DROP TABLE ...` through. Only `SELECT` and `WITH` prefixes pass,
+   modifying keywords (`INSERT`, `DELETE`, `PRAGMA`, `ATTACH`, ...) are rejected
+   anywhere, and function calls are restricted to an allowlist — a read-only
+   connection does not stop file-reading functions such as `readfile()`.
+2. **A read-only SQLite connection** (`openCacheDbReadOnly`). Writes, `ATTACH`
+   and `PRAGMA` assignments fail at the engine level even if validation were
+   bypassed. The connection never creates or initializes a database.
+
+Additional caps: channel IDs are validated as `UC` + 22 characters; SQL is
+limited to 8,000 characters; at most 50 parameters of bounded type and length;
+plain `?` placeholders only (named/numbered are rejected); 1–1,000 rows and a
+1 MB serialized-result ceiling. A missing or stale cache is reported with the
+rebuild command, never silently built by a query.
+
+When changing this surface, add an adversarial test to `tests/cache-query.test.ts`
+for every new keyword, function, or parameter form. A denylist alone is not a
+safety boundary.
+
 ## Dependency Security
 
 ### Keep Dependencies Updated

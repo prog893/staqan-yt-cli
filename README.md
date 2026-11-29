@@ -160,6 +160,15 @@ Connect with Claude Desktop for natural language YouTube management:
 - "List the 10 most recent videos from @mkbhd"
 - "Search for videos about 'craft beer' in my channel"
 
+An agent can also query the local report cache offline with the
+`youtube_query_cache` tool — one read-only `SELECT` or `WITH` statement, no API
+quota. Build the cache first with `staqan-yt config cache status`, then ask
+things like "query the cache for total views by day in March". The tool
+accepts plain `?` placeholders and a `limit` (1–1000, default 100);
+per-metric values live in the `fields` JSON column, so use
+`json_extract(fields, '$.views')`. Values archived from CSV are strings.
+See [analytics](docs/commands/analytics.md#querying-the-local-cache-offline).
+
 ## Common Use Cases
 
 ### Batch Update Video Titles
