@@ -9,6 +9,15 @@ import { ChannelHandle } from '../types';
 
 const CONFIG_DIR = path.join(os.homedir(), '.staqan-yt-cli');
 const CACHE_DIR = path.join(CONFIG_DIR, 'cache');
+
+/**
+ * Root for disposable caches, resolved per call. Overridable for tests via
+ * STAQAN_YT_CACHE_DIR; unset, disposable data stays under ~/.staqan-yt-cli/cache
+ * and never under the report archive directory (~/.staqan-yt-cli/data).
+ */
+function getCacheDir(): string {
+  return process.env.STAQAN_YT_CACHE_DIR || CACHE_DIR;
+}
 const CREDENTIALS_PATH = path.join(CONFIG_DIR, 'credentials.json');
 const TOKEN_PATH = path.join(CONFIG_DIR, 'token.json');
 
@@ -1004,6 +1013,7 @@ export {
   createSpinner,
   CONFIG_DIR,
   CACHE_DIR,
+  getCacheDir,
   CREDENTIALS_PATH,
   TOKEN_PATH,
   ensureConfigDir,
